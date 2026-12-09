@@ -20,6 +20,7 @@
 #include <ESP8266WiFi.h>
 #include <LittleFS.h>
 #include <lwip/napt.h>
+#include <gluedebug.h> // phy_capture
 #include "C_ESP/StaticWiFi_Conn.hpp"
 #include "C_General/Error.hpp"
 
@@ -159,10 +160,12 @@ namespace FanBridge {
     struct Ev_t {
       uint32_t ms, src, dst;
       uint16_t sp, dp;
-      uint8_t ifn, proto, flags; // TCP flags, or the ICMP type
+      uint8_t ifn, proto, flags; // TCP flags, the ICMP type, or the ARP opcode
       uint8_t csum;              // TCP checksum: 0 bad, 1 good, 2 segment not all in this pbuf
+      bool in, ok;               // received; ok false = the glue had no pbuf, frame dropped
     };
-    constexpr uint8_t N = 24;
+    constexpr uint8_t ArpProto = 0xFE; // Ev_t::proto for an ARP frame
+    constexpr uint8_t N = 40;
     inline Ev_t Ring[N];
     inline uint32_t Count = 0; // all recorded, the ring keeps the last N
     inline uint16_t Port = 20320;
@@ -187,45 +190,69 @@ namespace FanBridge {
       return s == 0xFFFF;
     } // TcpChecksumOK
 
-    inline void Note(uint8_t ifn, const pbuf *p) {
-      if(p->len < 20) return;
-      const uint8_t *h = (const uint8_t *)p->payload;
+    inline Ev_t &Next(uint8_t ifn, bool in, bool ok) {
+      Ev_t &e = Ring[Count++ % N];
+      e.ms = millis();
+      e.ifn = ifn, e.in = in, e.ok = ok, e.sp = e.dp = 0, e.csum = 2;
+      return e;
+    }
+
+    /// `h` is an IPv4 header with `len` bytes behind it.
+    inline void Note(uint8_t ifn, bool in, bool ok, const uint8_t *h, uint16_t len) {
+      if(len < 20) return;
       if((h[0] >> 4) != 4) return;
       const uint8_t hl = (h[0] & 15) * 4, proto = h[9];
       if(hl < 20) return;
       uint16_t sp = 0, dp = 0;
       uint8_t flags, csum = 2;
       if(proto == IP_PROTO_TCP) {
-        if(p->len < hl + 14) return;
+        if(len < hl + 14) return;
         sp = h[hl] << 8 | h[hl + 1];
         dp = h[hl + 2] << 8 | h[hl + 3];
         if(sp != Port && dp != Port) return;
         flags = h[hl + 13];
-        csum = TcpChecksumOK(h, hl, p->len);
+        csum = TcpChecksumOK(h, hl, len);
         if(flags & 2) { // SYN
           const uint8_t k = SynCount++ % NS;
-          SynLen[k] = p->len < SynBytes ? p->len : SynBytes;
+          SynLen[k] = len < SynBytes ? len : SynBytes;
           memcpy(Syn[k], h, SynLen[k]);
         }
       } else if(proto == IP_PROTO_ICMP) {
-        if(p->len < hl + 1 || h[hl] != 3) return;
+        if(len < hl + 1 || h[hl] != 3) return;
         flags = h[hl];
       } else return;
-      Ev_t &e = Ring[Count++ % N];
-      e.ms = millis();
+      Ev_t &e = Next(ifn, in, ok);
       memcpy(&e.src, h + 12, 4);
       memcpy(&e.dst, h + 16, 4);
-      e.sp = sp, e.dp = dp, e.ifn = ifn, e.proto = proto, e.flags = flags, e.csum = csum;
+      e.sp = sp, e.dp = dp, e.proto = proto, e.flags = flags, e.csum = csum;
     } // Note
 
     template <uint8_t I>
     err_t Out(struct netif *n, struct pbuf *p, const ip4_addr_t *a) {
-      Note(I, p);
+      Note(I, false, true, (const uint8_t *)p->payload, p->len);
       return Orig[I](n, p, a);
     }
 
+    /// The glue's link-level tap (lwip-esp.c): every Ethernet frame the SDK hands up, before
+    /// lwIP, with success false when no pbuf could be allocated for it; and every frame sent.
+    /// Received IPv4 and both directions of ARP are recorded; IP going out comes from Out().
+    inline void Phy(int ifn, const char *data, size_t len, int out, int success) {
+      if(len < 14) return;
+      const uint8_t *f = (const uint8_t *)data;
+      const uint16_t type = f[12] << 8 | f[13];
+      if(type == 0x0800 && !out) Note(ifn, true, success, f + 14, len - 14);
+      else if(type == 0x0806 && len >= 14 + 28) {
+        const uint8_t *a = f + 14;
+        Ev_t &e = Next(ifn, !out, success);
+        memcpy(&e.src, a + 14, 4); // sender IP
+        memcpy(&e.dst, a + 24, 4); // target IP
+        e.proto = ArpProto, e.flags = a[7];
+      }
+    } // Phy
+
     /// Idempotent; re-wraps if anything ever resets the pointer.
     inline void Arm() {
+      phy_capture = Phy;
       for(netif *n = netif_list; n; n = n->next) {
         if(n->num > SOFTAP_IF) continue;
         const netif_output_fn want = n->num == STATION_IF ? Out<STATION_IF> : Out<SOFTAP_IF>;
@@ -240,8 +267,16 @@ namespace FanBridge {
       String r = String("trace port=") + Port + " recorded=" + Count + " now_ms=" + millis() + "\n";
       for(uint32_t i = Count > N ? Count - N : 0; i < Count; ++i) {
         const Ev_t &e = Ring[i % N];
-        r += String(e.ms) + (e.ifn == STATION_IF ? " sta> " : " ap> ") + IPAddress(e.src).toString() + ":" + e.sp +
-             " > " + IPAddress(e.dst).toString() + ":" + e.dp;
+        r += String(e.ms) + (e.ifn == STATION_IF ? " sta" : " ap") + (e.in ? "< " : "> ");
+        if(e.proto == ArpProto) {
+          r += String("ARP ") + (e.flags == 1 ? "who-has " : e.flags == 2 ? "reply " : "op? ") +
+               IPAddress(e.dst).toString() + " from " + IPAddress(e.src).toString();
+          if(!e.ok) r += " NOT-DELIVERED";
+          r += "\n";
+          continue;
+        }
+        r += IPAddress(e.src).toString() + ":" + e.sp + " > " + IPAddress(e.dst).toString() + ":" + e.dp;
+        if(!e.ok) r += " NOT-DELIVERED";
         if(e.proto == IP_PROTO_ICMP) r += String(" ICMP unreach");
         else {
           r += " ";
