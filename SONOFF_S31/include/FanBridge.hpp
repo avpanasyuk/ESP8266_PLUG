@@ -265,7 +265,7 @@ namespace FanBridge {
     uint8_t out[256];
     size_t n = 0;
     for(size_t i = 0; i < hex.length(); i += 2) {
-      if(!isxdigit(hex[i]) || !isxdigit(hex[i + 1])) return "probe: not hex\n";
+      if(!isxdigit((unsigned char)hex[i]) || !isxdigit((unsigned char)hex[i + 1])) return "probe: not hex\n";
       const char b[3] = {hex[i], hex[i + 1], 0};
       out[n++] = (uint8_t)strtoul(b, nullptr, 16);
     }
