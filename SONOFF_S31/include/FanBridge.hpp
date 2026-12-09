@@ -47,7 +47,7 @@ namespace FanBridge {
   enum class State_t : uint8_t { HOME, SEEKING, JOINING, BRIDGED };
   inline State_t State = State_t::HOME;
   inline uint32_t SeekStart_ms, LastScan_ms, StateSince_ms, LinkDownSince_ms;
-  inline bool Scanning = false, NaptReady = false;
+  inline bool Scanning = false, NaptReady = false, SoftApUp = false;
   // Events while away never reach the fleet log, so /fan carries the tallies.
   inline uint16_t Bridges = 0, JoinFails = 0, LinkLosses = 0, ScanWedges = 0;
   inline int32_t FanChannel = 0, FanRSSI = 0;
@@ -79,6 +79,10 @@ namespace FanBridge {
   inline const char *Invalid(const String &ssid, const String &own_s, const String &fan_s, const String &key,
                              IPAddress &own, IPAddress &fan) {
     if(ssid.length() == 0 || ssid.length() > 32) return "ssid must be 1-32 chars";
+    // The file is one field per line.
+    for(const String *f : {&ssid, &key})
+      for(char c : *f)
+        if(c == '\n' || c == '\r') return "ssid and key must not contain line breaks";
     if(!own.fromString(own_s) || !fan.fromString(fan_s)) return "ip and fan must be IPv4 addresses";
     if(key.length() != 0 && (key.length() < 8 || key.length() > 63)) return "key must be empty or 8-63 chars";
     const uint32_t m = Mask24;
@@ -137,11 +141,11 @@ namespace FanBridge {
     WiFi.softAPConfig(AP_IP, AP_IP, Mask24);
     // Raised on the device's channel from the start: the softAP follows the station, and the
     // ESP8266 announces no channel switch, so a client that joined elsewhere would be dropped.
-    if(!WiFi.softAP(String(Name) + "-fan", Key.length() ? Key.c_str() : nullptr, FanChannel))
-      debug_puts("FAN,softAP start FAILED\n");
+    // Without it there is nothing to bridge to: JOINING then fails the join rather than claim one.
+    SoftApUp = WiFi.softAP(String(Name) + "-fan", Key.length() ? Key.c_str() : nullptr, FanChannel);
+    if(!SoftApUp) debug_printf("FAN,softAP start FAILED ch=%d\n", (int)FanChannel);
     // Modem sleep defers each frame to a DTIM beacon, ~100 ms; the device's ~50 ms half-close
     // window does not survive that.
-    SleepAtHome = WiFi.getSleepMode();
     if(!WiFi.setSleepMode(WIFI_NONE_SLEEP)) debug_puts("FAN,NONE_SLEEP FAILED\n");
     WiFi.begin(FanSSID.c_str(), nullptr, FanChannel, FanBSSID);
     SetState(State_t::JOINING);
@@ -206,6 +210,8 @@ namespace FanBridge {
   /// Once in setup(), after the web server has mounted LittleFS.
   inline void Begin(const char *DeviceName) {
     Name = DeviceName;
+    // Once: re-reading it at each join would bake in NONE_SLEEP after a failed restore.
+    SleepAtHome = WiFi.getSleepMode();
     Load();
   } // Begin
 
@@ -226,7 +232,7 @@ namespace FanBridge {
       else Seek(RelayOn);
       break;
     case State_t::JOINING:
-      if(WiFi.status() == WL_CONNECTED && RelayOn && StartBridge()) break;
+      if(WiFi.status() == WL_CONNECTED && RelayOn && SoftApUp && StartBridge()) break;
       if(WiFi.status() == WL_CONNECTED || !RelayOn || millis() - StateSince_ms > Join_ms) {
         if(RelayOn) ++JoinFails;
         debug_printf("FAN,join failed status=%d\n", (int)WiFi.status());
