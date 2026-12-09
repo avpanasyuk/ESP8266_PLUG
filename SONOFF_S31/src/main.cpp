@@ -13,6 +13,7 @@
 #include "C_ESP/FleetServerOTA.hpp"   // avp::PullUpdateFromFleetServer
 #include "C_ESP/FleetServerDebug.hpp" // avp::FleetServerDebug (debug -> bsd Debug_log.csv)
 #include "C_ESP/BootLog.hpp"          // avp::LogBoot
+#include "FanBridge.hpp"
 #include <Arduino.h>
 #include <EEPROM.h>
 
@@ -23,7 +24,7 @@
 // MINOR for a new capability, MAJOR for a breaking change (e.g. a PERSIST_SIG bump). Not a
 // deploy counter, and not what triggers a fleet update (see below) -- so bump it in the commit
 // that changes behaviour, not at upload time, and every build stays uniquely identified.
-#define FW_VERSION "6.50.0"
+#define FW_VERSION "6.51.0"
 
 // Enforced, because a version is only worth having if its format cannot drift: a malformed
 // FW_VERSION fails the build rather than shipping. Digits and exactly two dots, every group
@@ -61,8 +62,8 @@ extern "C" {
     avp::HTML_Log::Add(s);
     // ArduinoOTA's progress line ends in '\r', which never flushes a row -- it would
     // ship as overlong junk once the 160-char buffer filled. Nothing during an OTA is
-    // worth centralizing anyway.
-    if(!avp::StaticWiFi_Conn::OTA_IsInProgress) avp::FleetServerDebug::puts(s);
+    // worth centralizing anyway. Bridged to the fan, bsd is unreachable.
+    if(!avp::StaticWiFi_Conn::OTA_IsInProgress && !FanBridge::Away()) avp::FleetServerDebug::puts(s);
 #ifdef DEBUG_SERIAL
     DEBUG_SERIAL.print(s);
     DEBUG_SERIAL.flush();
@@ -208,6 +209,7 @@ void setup() {
       "RelayStatus\"</em></li>"
       "<li> <a href='/energy_reset' onclick='return confirm(\"Zero the accumulated energy?\")'>energy_reset</a>"
       " - zero the energy accumulator</li>"
+      "<li> <a href='/fan'>fan</a> - fan bridge state; ?ssid=&amp;ip=&amp;fan=&amp;key= configures, ?ssid= disables</li>"
       "<b>Correction multipliers: </b><br>"
       "<form method='get' action='set'><label>Current: </label><input name='CurrentFactor' length=5><input "
       "type='submit'></form>"
@@ -219,6 +221,7 @@ void setup() {
   Opts.status_indication_func_ = avp::StaticWiFi_Conn::Blinken;
 
   avp::StaticWebServer::begin(Opts);
+  FanBridge::Begin(Opts.Name);
 
   // WiFi.setPhyMode(WIFI_PHY_MODE_11G); that's 802.11g mode, we do not do it
   
@@ -260,6 +263,8 @@ void setup() {
              (RelayIsOn() ? "1" : "0") + "\n");
   });
 
+  w.on("/fan", HTTP_GET, [&]() { w.send(200, "text/plain", FanBridge::Handle(w)); });
+
   w.on("/energy_reset", HTTP_GET, [&]() {
     ResetEnergy();
     w.send(200, "text/plain", String("Energy accumulator zeroed"));
@@ -275,14 +280,14 @@ void setup() {
 // hurry an update along; a plug whose load is ON waits for its own next off window,
 // or takes an espota push to plug-XXYYZZ (which lasts only until that window).
 static void CheckFleetOTA() {
-  if(!RelayIsOn()) avp::PullUpdateFromFleetServer(NAME, FW_VERSION);
+  if(!RelayIsOn() && !FanBridge::Away()) avp::PullUpdateFromFleetServer(NAME, FW_VERSION);
 } // CheckFleetOTA
 
 // The BOOT row has to wait for the connection -- FleetServerDebug silently drops
 // anything posted before WL_CONNECTED, so emitting it from setup() would lose it.
 static void LogBootOnce() {
   static bool done = false;
-  if(done || WiFi.status() != WL_CONNECTED) return;
+  if(done || WiFi.status() != WL_CONNECTED || FanBridge::Away()) return;
   done = true;
   // No `extra`: LogBoot reads and reports RSSI itself, so passing one here duplicated
   // the field in the fleet CSV.
@@ -321,6 +326,7 @@ void loop() {
   avp::Periodically<LogBootOnce>::Run(1000); // no-op after the first connected pass
   avp::Periodically<CheckFleetOTA>::Run(60UL * 1000); // fleet pull-OTA, once a minute (relay-off only)
   avp::StaticWebServer::call_in_loop();
+  FanBridge::Loop(RelayIsOn());
   // After call_in_loop(), so an /on or /off handled this pass is seen in the same pass --
   // and after its send(), so the bsd POST never delays the caller's reply.
   LogRelayEdge();
