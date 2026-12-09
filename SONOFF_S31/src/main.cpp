@@ -13,14 +13,35 @@
 #include "C_ESP/FleetServerOTA.hpp"   // avp::PullUpdateFromFleetServer
 #include "C_ESP/FleetServerDebug.hpp" // avp::FleetServerDebug (debug -> bsd Debug_log.csv)
 #include "C_ESP/BootLog.hpp"          // avp::LogBoot
+#include "FanBridge.hpp"
 #include <Arduino.h>
 #include <EEPROM.h>
 
 #ifndef GIT_REV
 #define GIT_REV "nogit" // overridden by git_rev.py extra_script at build time
 #endif
-// Human deploy counter, bumped on every upload; the single version source.
-#define FW_VERSION "6.41"
+// The single version source. MAJOR.MINOR.PATCH per the tree-wide standard: PATCH for a fix,
+// MINOR for a new capability, MAJOR for a breaking change (e.g. a PERSIST_SIG bump). Not a
+// deploy counter, and not what triggers a fleet update (see below) -- so bump it in the commit
+// that changes behaviour, not at upload time, and every build stays uniquely identified.
+#define FW_VERSION "6.55.0"
+
+// Enforced, because a version is only worth having if its format cannot drift: a malformed
+// FW_VERSION fails the build rather than shipping. Digits and exactly two dots, every group
+// non-empty.
+static constexpr bool IsSemver(const char *s) {
+  int dots = 0, digits = 0;
+  for(; *s != '\0'; ++s) {
+    if(*s == '.') {
+      if(digits == 0) return false;
+      ++dots;
+      digits = 0;
+    } else if(*s >= '0' && *s <= '9') ++digits;
+    else return false;
+  }
+  return dots == 2 && digits > 0;
+} // IsSemver
+static_assert(IsSemver(FW_VERSION), "FW_VERSION must be MAJOR.MINOR.PATCH -- see README");
 // Web-page form, FW_VERSION with the build's commit appended. Fleet OTA is
 // MD5-gated, so both forms are informational.
 static constexpr const char *Version = FW_VERSION "+" GIT_REV;
@@ -41,8 +62,8 @@ extern "C" {
     avp::HTML_Log::Add(s);
     // ArduinoOTA's progress line ends in '\r', which never flushes a row -- it would
     // ship as overlong junk once the 160-char buffer filled. Nothing during an OTA is
-    // worth centralizing anyway.
-    if(!avp::StaticWiFi_Conn::OTA_IsInProgress) avp::FleetServerDebug::puts(s);
+    // worth centralizing anyway. Bridged to the fan, bsd is unreachable.
+    if(!avp::StaticWiFi_Conn::OTA_IsInProgress && !FanBridge::Away()) avp::FleetServerDebug::puts(s);
 #ifdef DEBUG_SERIAL
     DEBUG_SERIAL.print(s);
     DEBUG_SERIAL.flush();
@@ -117,6 +138,11 @@ static void ButtonCheck() {
 
   if(!SwitchState) {
     if(++NumCyclesButtonIsPressed >= ButtonReset_s * 1000 / ButtonChkPeriod_ms) {
+      // Two independent credential stores, and only the second one is ours: the SDK keeps
+      // its own copy in flash, while StaticWiFi_Conn reads LittleFS /net_auth.txt on every
+      // boot. Erasing just the SDK's left the stored credentials to come straight back --
+      // which made the button, the one recovery path that needs no network, a no-op.
+      avp::StaticWiFi_Conn::ForgetAUTH();
       WiFi.disconnect(true);
       // button was pressed long enough
       ESP.reset();
@@ -183,6 +209,7 @@ void setup() {
       "RelayStatus\"</em></li>"
       "<li> <a href='/energy_reset' onclick='return confirm(\"Zero the accumulated energy?\")'>energy_reset</a>"
       " - zero the energy accumulator</li>"
+      "<li> <a href='/fan'>fan</a> - fan bridge state; ?ssid=&amp;ip=&amp;fan=&amp;key= configures, ?ssid= disables</li>"
       "<b>Correction multipliers: </b><br>"
       "<form method='get' action='set'><label>Current: </label><input name='CurrentFactor' length=5><input "
       "type='submit'></form>"
@@ -194,10 +221,10 @@ void setup() {
   Opts.status_indication_func_ = avp::StaticWiFi_Conn::Blinken;
 
   avp::StaticWebServer::begin(Opts);
+  FanBridge::Begin(Opts.Name);
 
   // WiFi.setPhyMode(WIFI_PHY_MODE_11G); that's 802.11g mode, we do not do it
   
-  avp::HTML_Log::begin();
 #ifdef DEBUG // bench-only flash inventory: pure noise in the fleet log
   debug_puts("debug_puts output here!\n");
   debug_printf("Sketch size:     %u\n", ESP.getSketchSize());
@@ -236,6 +263,8 @@ void setup() {
              (RelayIsOn() ? "1" : "0") + "\n");
   });
 
+  w.on("/fan", HTTP_GET, [&]() { w.send(200, "text/plain", FanBridge::Handle(w)); });
+
   w.on("/energy_reset", HTTP_GET, [&]() {
     ResetEnergy();
     w.send(200, "text/plain", String("Energy accumulator zeroed"));
@@ -251,19 +280,44 @@ void setup() {
 // hurry an update along; a plug whose load is ON waits for its own next off window,
 // or takes an espota push to plug-XXYYZZ (which lasts only until that window).
 static void CheckFleetOTA() {
-  if(!RelayIsOn()) avp::PullUpdateFromFleetServer(NAME, FW_VERSION);
+  // Connected, not merely not-away: after a bridge the home lease takes seconds to return.
+  if(!RelayIsOn() && !FanBridge::Away() && WiFi.status() == WL_CONNECTED)
+    avp::PullUpdateFromFleetServer(NAME, FW_VERSION);
 } // CheckFleetOTA
 
 // The BOOT row has to wait for the connection -- FleetServerDebug silently drops
 // anything posted before WL_CONNECTED, so emitting it from setup() would lose it.
 static void LogBootOnce() {
   static bool done = false;
-  if(done || WiFi.status() != WL_CONNECTED) return;
+  if(done || WiFi.status() != WL_CONNECTED || FanBridge::Away()) return;
   done = true;
   // No `extra`: LogBoot reads and reports RSSI itself, so passing one here duplicated
   // the field in the fleet CSV.
   avp::LogBoot(FW_VERSION, GIT_REV);
 } // LogBootOnce
+
+// Relay transitions are read off the PIN, never hooked into /on and /off. Four things move
+// that relay -- /on, /off, the hardware button, and the inherited /pin?i=12&set= -- so a
+// handler-level hook would miss half of them, and /pin exists precisely to write GPIOs
+// behind the application's back. Same reasoning that keeps RelayIsOn() reading the pin.
+//
+// The row carries the energy accumulator, which is what makes the log worth keeping: field 4
+// on the OFF row minus field 4 on the preceding ON row is that interval's consumption, with
+// no uptime arithmetic and no duty-cycle estimate. Watts is the draw at the instant of the
+// edge -- meaningful on OFF (what was cut), ~0 on ON (nothing is drawn yet), carried on both
+// so the schema is fixed and parseable.
+//
+// Boot is deliberately NOT logged: setup() always forces the relay LOW, so a row there would
+// carry no information. Its ABSENCE is the signal instead -- a RELAY,state=1 followed by a
+// BOOT with no state=0 between them means that reboot cut a live load.
+static void LogRelayEdge() {
+  static int8_t Last = -1;
+  const bool IsOn = RelayIsOn();
+  if(Last < 0) { Last = IsOn; return; } // adopt the post-setup state; BOOT already reports it
+  if(Last == (int8_t)IsOn) return;
+  Last = IsOn;
+  debug_printf("RELAY,state=%d,W=%.2f,Wh=%.4f\n", IsOn, power, energy);
+} // LogRelayEdge
 
 void loop() {
   // put your main code here, to run repeatedly:
@@ -274,5 +328,9 @@ void loop() {
   avp::Periodically<LogBootOnce>::Run(1000); // no-op after the first connected pass
   avp::Periodically<CheckFleetOTA>::Run(60UL * 1000); // fleet pull-OTA, once a minute (relay-off only)
   avp::StaticWebServer::call_in_loop();
+  FanBridge::Loop(RelayIsOn());
+  // After call_in_loop(), so an /on or /off handled this pass is seen in the same pass --
+  // and after its send(), so the bsd POST never delays the caller's reply.
+  LogRelayEdge();
   yield();
 } // loop
