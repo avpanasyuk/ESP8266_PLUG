@@ -151,9 +151,84 @@ namespace FanBridge {
     SetState(State_t::JOINING);
   } // Join
 
+  /// Packet trace for /fan?trace: every IP packet the plug sends, forwarded or its own, leaves
+  /// through netif->output, after NAPT has rewritten it. Records TCP to or from `Port` and any
+  /// ICMP destination-unreachable. The NAPT table itself is static inside the lwIP library.
+  /// output runs in the SDK's lwIP context and /fan in loop(): they never preempt each other.
+  namespace Trace {
+    struct Ev_t {
+      uint32_t ms, src, dst;
+      uint16_t sp, dp;
+      uint8_t ifn, proto, flags; // TCP flags, or the ICMP type
+    };
+    constexpr uint8_t N = 24;
+    inline Ev_t Ring[N];
+    inline uint32_t Count = 0; // all recorded, the ring keeps the last N
+    inline uint16_t Port = 20320;
+    inline netif_output_fn Orig[2] = {nullptr, nullptr};
+
+    inline void Note(uint8_t ifn, const pbuf *p) {
+      if(p->len < 20) return;
+      const uint8_t *h = (const uint8_t *)p->payload;
+      if(h[0] >> 4 != 4) return;
+      const uint8_t hl = (h[0] & 15) * 4, proto = h[9];
+      uint16_t sp = 0, dp = 0;
+      uint8_t flags;
+      if(proto == IP_PROTO_TCP) {
+        if(p->len < hl + 14) return;
+        sp = h[hl] << 8 | h[hl + 1];
+        dp = h[hl + 2] << 8 | h[hl + 3];
+        if(sp != Port && dp != Port) return;
+        flags = h[hl + 13];
+      } else if(proto == IP_PROTO_ICMP) {
+        if(p->len < hl + 1 || h[hl] != 3) return;
+        flags = h[hl];
+      } else return;
+      Ev_t &e = Ring[Count++ % N];
+      e.ms = millis();
+      memcpy(&e.src, h + 12, 4);
+      memcpy(&e.dst, h + 16, 4);
+      e.sp = sp, e.dp = dp, e.ifn = ifn, e.proto = proto, e.flags = flags;
+    } // Note
+
+    template <uint8_t I>
+    err_t Out(struct netif *n, struct pbuf *p, const ip4_addr_t *a) {
+      Note(I, p);
+      return Orig[I](n, p, a);
+    }
+
+    /// Idempotent. The glue adds both netifs once at boot and never re-inits them.
+    inline void Arm() {
+      for(netif *n = netif_list; n; n = n->next)
+        if(n->num <= SOFTAP_IF && !Orig[n->num] && n->output) {
+          Orig[n->num] = n->output;
+          n->output = n->num == STATION_IF ? Out<STATION_IF> : Out<SOFTAP_IF>;
+        }
+    } // Arm
+
+    inline String Report() {
+      String r = String("trace port=") + Port + " recorded=" + Count + " now_ms=" + millis() + "\n";
+      for(uint32_t i = Count > N ? Count - N : 0; i < Count; ++i) {
+        const Ev_t &e = Ring[i % N];
+        r += String(e.ms) + (e.ifn == STATION_IF ? " sta> " : " ap> ") + IPAddress(e.src).toString() + ":" + e.sp +
+             " > " + IPAddress(e.dst).toString() + ":" + e.dp;
+        if(e.proto == IP_PROTO_ICMP) r += String(" ICMP unreach");
+        else {
+          r += " ";
+          const char *fl = "FSRPAU";
+          for(uint8_t b = 0; b < 6; ++b)
+            if(e.flags & 1 << b) r += fl[b];
+        }
+        r += "\n";
+      }
+      return r;
+    } // Report
+  } // namespace Trace
+
   /// False if NAPT would not enable: the caller treats that as a failed join.
   inline bool StartBridge() {
     if(ip_napt_enable_no(SOFTAP_IF, 1) != ERR_OK) return false; // the table exists: Load()
+    Trace::Arm();
     LinkDownSince_ms = 0;
     ++Bridges;
     SetState(State_t::BRIDGED);
@@ -310,6 +385,10 @@ namespace FanBridge {
   /// /fan?probe=<hex>[&port=N] runs Probe() (port defaults to 20320).
   inline String Handle(ESP8266WebServer &s) {
     String r;
+    if(s.hasArg("trace")) {
+      r += Trace::Report();
+      if(s.arg("trace") == "clear") Trace::Count = 0;
+    }
     if(s.hasArg("probe")) r += Probe(s.arg("probe"), s.hasArg("port") ? s.arg("port").toInt() : 20320);
     if(s.hasArg("ssid")) {
       String ssid = s.arg("ssid"), key = s.arg("key");

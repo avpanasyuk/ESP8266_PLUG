@@ -24,7 +24,7 @@
 // MINOR for a new capability, MAJOR for a breaking change (e.g. a PERSIST_SIG bump). Not a
 // deploy counter, and not what triggers a fleet update (see below) -- so bump it in the commit
 // that changes behaviour, not at upload time, and every build stays uniquely identified.
-#define FW_VERSION "6.52.0"
+#define FW_VERSION "6.53.0"
 
 // Enforced, because a version is only worth having if its format cannot drift: a malformed
 // FW_VERSION fails the build rather than shipping. Digits and exactly two dots, every group
