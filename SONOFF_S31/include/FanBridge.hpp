@@ -170,8 +170,9 @@ namespace FanBridge {
     inline void Note(uint8_t ifn, const pbuf *p) {
       if(p->len < 20) return;
       const uint8_t *h = (const uint8_t *)p->payload;
-      if(h[0] >> 4 != 4) return;
+      if((h[0] >> 4) != 4) return;
       const uint8_t hl = (h[0] & 15) * 4, proto = h[9];
+      if(hl < 20) return;
       uint16_t sp = 0, dp = 0;
       uint8_t flags;
       if(proto == IP_PROTO_TCP) {
@@ -197,13 +198,16 @@ namespace FanBridge {
       return Orig[I](n, p, a);
     }
 
-    /// Idempotent. The glue adds both netifs once at boot and never re-inits them.
+    /// Idempotent; re-wraps if anything ever resets the pointer.
     inline void Arm() {
-      for(netif *n = netif_list; n; n = n->next)
-        if(n->num <= SOFTAP_IF && !Orig[n->num] && n->output) {
+      for(netif *n = netif_list; n; n = n->next) {
+        if(n->num > SOFTAP_IF) continue;
+        const netif_output_fn want = n->num == STATION_IF ? Out<STATION_IF> : Out<SOFTAP_IF>;
+        if(n->output && n->output != want) {
           Orig[n->num] = n->output;
-          n->output = n->num == STATION_IF ? Out<STATION_IF> : Out<SOFTAP_IF>;
+          n->output = want;
         }
+      }
     } // Arm
 
     inline String Report() {
@@ -217,7 +221,7 @@ namespace FanBridge {
           r += " ";
           const char *fl = "FSRPAU";
           for(uint8_t b = 0; b < 6; ++b)
-            if(e.flags & 1 << b) r += fl[b];
+            if(e.flags & (1 << b)) r += fl[b];
         }
         r += "\n";
       }
@@ -386,8 +390,10 @@ namespace FanBridge {
   inline String Handle(ESP8266WebServer &s) {
     String r;
     if(s.hasArg("trace")) {
-      r += Trace::Report();
-      if(s.arg("trace") == "clear") Trace::Count = 0;
+      if(s.arg("trace") == "clear") {
+        Trace::Count = 0;
+        r += "trace cleared\n";
+      } else r += Trace::Report();
     }
     if(s.hasArg("probe")) r += Probe(s.arg("probe"), s.hasArg("port") ? s.arg("port").toInt() : 20320);
     if(s.hasArg("ssid")) {
