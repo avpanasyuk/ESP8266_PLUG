@@ -43,7 +43,7 @@ one recovery path that needs no network.
 | `config?ssid=…&pass=…` | set credentials; answers 400 if either is missing or empty |
 | `forget` | erase stored credentials and reboot to the compile-time default |
 | `pin?i=n[&set=v][&mode=v]` | read or drive any GPIO — inherited from C_ESP; `i=12` is the relay |
-| `fan` | fan-bridge state and tallies; `fan?ssid=…&ip=…&fan=…&key=…` configures, `fan?ssid=` disables, `fan?probe=<hex>[&port=n]` tests TCP to the device from the plug itself, `fan?trace[=clear]` lists the TCP-20320 and ICMP-unreachable packets the plug sent and received on each interface, and every ARP frame, with a TCP checksum check and the raw headers of the last SYNs (below) |
+| `fan` | fan-bridge state and tallies; `fan?ssid=…&ip=…&fan=…&key=…` configures, `fan?ssid=` disables, `fan?probe=<hex>[&port=n]` tests TCP to the device from the plug itself, `fan?trace[=clear]` lists the TCP-20320 and ICMP-unreachable packets the plug sent and received on each interface, and every ARP frame, with a TCP checksum check and the raw headers of each connection's first SYN out, SYN in and SYN-ACK in (below) |
 
 ## Fan bridge (per unit, off by default)
 
@@ -63,7 +63,13 @@ bsd log are skipped, and its HTTP API answers only on the softAP address (`AP_IP
 `FanBridge.hpp`), through the router. Events in that time reach only `/log`; `/fan` carries the
 tallies (`bridges`, `join_fails`, `link_losses`, `scan_wedges`) and free heap. The router needs a
 static route to the device's /24 via the softAP address and must not take a default route from
-the softAP's DHCP. Any reboot opens the relay (as on every plug) and so powers the device off.
+the softAP's DHCP. Everything it forwards must leave with its softAP-side address as the source:
+NAPT maps a reply back to whatever source it saw, and the plug routes only the softAP /24, so a
+router that rewrites the source to its WAN address (OpenWrt fw4 reflection on a port forward to
+the device) gets the device's answer bounced as ICMP unreachable — ping still works, TCP does not.
+`/fan?probe=<hex>` tests the device from the plug itself, and `/fan?trace` lists each 20320 or
+ARP frame with its interface and direction, which shows the source the plug actually received.
+Any reboot opens the relay (as on every plug) and so powers the device off.
 
 Power is derived from the meter's CF pulse train rather than its power register, so it stays
 continuous down to the meter's ~0.2 W floor. Below that a plug reads zero watts *and* zero amps.
