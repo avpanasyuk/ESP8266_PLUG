@@ -58,6 +58,14 @@ it as a station with the static `ip` (the device's DHCP is not relied on), raise
 device's subnet through lwIP NAPT (layer 3, so TCP stays end to end). A failed join, a lost link,
 relay off, or a `/fan` change returns it home.
 
+What it suits: any mains-powered, always-on gadget that offers only its own access point (holographic
+LED fans and signs, some cameras, label printers, toys with an "AP-mode only" app) and sits in WiFi
+range of the plug. The device becomes reachable from the LAN or a script instead of moving a phone
+onto its network, and the plug doubles as its metered power switch. Limits: one device per plug;
+throughput well below a direct link (measure it for the device at hand); outbound only — a
+connection the device must open toward the LAN, or an inbound port, would need NAPT port maps the
+firmware does not set; and any plug reboot opens the relay, powering the device off.
+
 While bridged the plug is off the home network: its name does not reach it, the fleet pull and the
 bsd log are skipped, and its HTTP API answers only on the softAP address (`AP_IP` in
 `FanBridge.hpp`), through the router. Events in that time reach only `/log`; `/fan` carries the
