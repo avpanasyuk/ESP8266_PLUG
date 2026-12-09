@@ -75,18 +75,33 @@ namespace FanBridge {
     debug_printf("FAN,state=%s\n", StateName());
   } // SetState
 
+  /// One rule for /fan and for the file on disk: nullptr if acceptable, else why not.
+  inline const char *Invalid(const String &ssid, const String &own_s, const String &fan_s, const String &key,
+                             IPAddress &own, IPAddress &fan) {
+    if(ssid.length() == 0 || ssid.length() > 32) return "ssid must be 1-32 chars";
+    if(!own.fromString(own_s) || !fan.fromString(fan_s)) return "ip and fan must be IPv4 addresses";
+    if(key.length() != 0 && (key.length() < 8 || key.length() > 63)) return "key must be empty or 8-63 chars";
+    const uint32_t m = Mask24;
+    if((uint32_t)own == (uint32_t)fan || ((uint32_t)own & m) != ((uint32_t)fan & m) ||
+       ((uint32_t)own & m) == ((uint32_t)AP_IP & m))
+      return "ip and fan must differ, share one /24, and stay off the softAP's /24";
+    return nullptr;
+  } // Invalid
+
   inline void Load() {
     FanSSID = Key = "";
     File f = LittleFS.open(ConfigFile, "r");
     if(!f) return;
     String ssid = f.readStringUntil('\n'), own = f.readStringUntil('\n'), fan = f.readStringUntil('\n');
-    Key = f.readStringUntil('\n');
-    ssid.trim(), own.trim(), fan.trim(), Key.trim();
-    if(!OwnIP.fromString(own) || !FanIP.fromString(fan)) {
-      debug_puts("FAN,config unreadable -- bridge disabled\n");
+    String key = f.readStringUntil('\n');
+    ssid.trim(), own.trim(), fan.trim(), key.trim();
+    if(const char *why = Invalid(ssid, own, fan, key, OwnIP, FanIP)) {
+      debug_printf("FAN,config refused (%s) -- bridge disabled\n", why);
       return;
     }
-    // Here, on the home network, where a failure reaches the fleet log; a bridge without NAPT
+    Key = key;
+    // Here, on the home network, where a failure reaches the fleet log (from /fan; a boot-time
+    // failure precedes the connection and reaches only /log and /fan); a bridge without NAPT
     // would only blackhole the router. The table is allocated once and kept.
     if(!NaptReady) {
       err_t r = ip_napt_init(NaptEntries, NaptPortmaps);
@@ -128,11 +143,13 @@ namespace FanBridge {
     SetState(State_t::JOINING);
   } // Join
 
-  inline void StartBridge() {
-    ip_napt_enable_no(SOFTAP_IF, 1); // NaptReady is a precondition of Enabled(), see Load()
+  /// False if NAPT would not enable: the caller treats that as a failed join.
+  inline bool StartBridge() {
+    if(ip_napt_enable_no(SOFTAP_IF, 1) != ERR_OK) return false; // the table exists: Load()
     LinkDownSince_ms = 0;
     ++Bridges;
     SetState(State_t::BRIDGED);
+    return true;
   } // StartBridge
 
   /// The scanner is borrowed from the WiFi state machine for the scan only: its own rescan
@@ -155,7 +172,7 @@ namespace FanBridge {
       Scanning = false;
       int best = -1;
       for(int i = 0; i < n; ++i)
-        if(WiFi.SSID(i) == FanSSID && (best < 0 || WiFi.RSSI(i) > WiFi.RSSI(best))) best = i;
+        if(Enabled() && WiFi.SSID(i) == FanSSID && (best < 0 || WiFi.RSSI(i) > WiFi.RSSI(best))) best = i;
       if(best >= 0) {
         FanChannel = WiFi.channel(best);
         FanRSSI = WiFi.RSSI(best);
@@ -195,17 +212,18 @@ namespace FanBridge {
       }
       break;
     case State_t::SEEKING:
-      // A scan in flight finishes first: it holds the state machine suspended.
-      if(!RelayOn && !Scanning) SetState(State_t::HOME);
-      else if(RelayOn || Scanning) Seek();
-      if(!RelayOn && State == State_t::JOINING) { // the scan found it just as the relay opened
+      // A scan in flight finishes first: it holds the state machine suspended. Disabled by /fan
+      // mid-scan is the same exit as relay off.
+      if((!RelayOn || !Enabled()) && !Scanning) SetState(State_t::HOME);
+      else Seek();
+      if((!RelayOn || !Enabled()) && State == State_t::JOINING) { // found just as the reason to go ended
         GoHome();
         SetState(State_t::HOME);
       }
       break;
     case State_t::JOINING:
-      if(WiFi.status() == WL_CONNECTED) StartBridge();
-      else if(!RelayOn || millis() - StateSince_ms > Join_ms) {
+      if(WiFi.status() == WL_CONNECTED && RelayOn && StartBridge()) break;
+      if(WiFi.status() == WL_CONNECTED || !RelayOn || millis() - StateSince_ms > Join_ms) {
         if(RelayOn) ++JoinFails;
         debug_printf("FAN,join failed status=%d\n", (int)WiFi.status());
         GoHome();
@@ -234,17 +252,14 @@ namespace FanBridge {
     if(s.hasArg("ssid")) {
       String ssid = s.arg("ssid"), key = s.arg("key");
       IPAddress own, fan;
-      const uint32_t m = Mask24;
+      bool changed = false; // a refused request leaves a running bridge alone
       if(ssid.length() == 0) {
         LittleFS.remove(ConfigFile);
         FanSSID = "";
+        changed = true;
         r += "bridge disabled\n";
-      } else if(ssid.length() > 32 || !own.fromString(s.arg("ip")) || !fan.fromString(s.arg("fan")) ||
-                (key.length() != 0 && (key.length() < 8 || key.length() > 63)))
-        r += "refused: needs ssid (<=32), ip, fan, and key empty or 8-63 chars\n";
-      else if((uint32_t)own == (uint32_t)fan || ((uint32_t)own & m) != ((uint32_t)fan & m) ||
-              ((uint32_t)own & m) == ((uint32_t)AP_IP & m))
-        r += "refused: ip and fan must differ, share one /24, and stay off the softAP's /24\n";
+      } else if(const char *why = Invalid(ssid, s.arg("ip"), s.arg("fan"), key, own, fan))
+        r += String("refused: ") + why + "\n";
       else {
         File f = LittleFS.open(ConfigFile, "w");
         if(!f) r += "refused: cannot write config\n";
@@ -252,14 +267,15 @@ namespace FanBridge {
           f.printf("%s\n%s\n%s\n%s\n", ssid.c_str(), own.toString().c_str(), fan.toString().c_str(), key.c_str());
           f.close();
           Load();
+          changed = true;
           r += Enabled() ? "bridge configured\n" : "bridge NOT enabled -- see /log\n";
         }
       }
       // A scan in flight holds the state machine; SEEKING finishes it before reacting.
-      if(Away()) {
+      if(changed && Away()) {
         GoHome();
         SetState(State_t::HOME);
-      } else if(State == State_t::SEEKING && !Scanning) SetState(State_t::HOME);
+      } else if(changed && State == State_t::SEEKING && !Scanning) SetState(State_t::HOME);
     }
     r += String("state=") + StateName() + " since_s=" + (millis() - StateSince_ms) / 1000;
     if(Enabled())
