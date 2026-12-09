@@ -275,7 +275,7 @@ namespace FanBridge {
     uint32_t t0 = millis();
     // A refused SYN fails in milliseconds, an ignored one takes the whole timeout.
     if(!c.connect(FanIP, (uint16_t)port)) return r + " connect FAILED after " + (millis() - t0) + " ms\n";
-    c.setNoDelay(true); // a no-op before connect()
+    c.setNoDelay(true); // only effective after connect()
     r += String(" connect_ms=") + (millis() - t0);
     size_t sent = n ? c.write(out, n) : 0;
     r += String(" sent=") + sent;
