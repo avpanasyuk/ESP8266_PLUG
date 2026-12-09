@@ -255,10 +255,57 @@ namespace FanBridge {
   } // Loop
 
   /// GET /fan reports; /fan?ssid=<SSID>&ip=<own>&fan=<device>&key=<softAP key> enables (all
+  /// TCP to the device from the plug's own station address, outside NAPT: separates a device
+  /// that does not answer from a bridge that does not forward. Sends `hex`, then reads for up
+  /// to 2 s or until the device closes. Blocks loop() for up to ~5 s; diagnostic only.
+  inline String Probe(const String &hex, uint16_t port) {
+    if(State != State_t::BRIDGED) return "probe: not bridged\n";
+    if(hex.length() % 2 || hex.length() > 512) return "probe: hex must be an even number of digits, <= 256 bytes\n";
+    uint8_t out[256];
+    size_t n = 0;
+    for(size_t i = 0; i < hex.length(); i += 2) {
+      char b[3] = {hex[i], hex[i + 1], 0}, *end;
+      out[n++] = (uint8_t)strtoul(b, &end, 16);
+      if(*end) return "probe: not hex\n";
+    }
+    WiFiClient c;
+    c.setTimeout(3000);
+    c.setNoDelay(true);
+    String r = String("probe ") + FanIP.toString() + ":" + port;
+    uint32_t t0 = millis();
+    if(!c.connect(FanIP, port)) return r + " connect FAILED after " + (millis() - t0) + " ms\n";
+    r += String(" connect_ms=") + (millis() - t0);
+    size_t sent = n ? c.write(out, n) : 0;
+    r += String(" sent=") + sent;
+    uint32_t t1 = millis(), first_ms = 0, closed_ms = 0;
+    size_t got = 0;
+    char head[65] = "";
+    while(millis() - t1 < 2000) {
+      int a = c.available();
+      if(a > 0) {
+        if(!got) first_ms = millis() - t1;
+        uint8_t buf[128];
+        int k = c.read(buf, min(a, (int)sizeof(buf)));
+        for(int i = 0; i < k && got + i < 32; ++i) sprintf(head + 2 * (got + i), "%02x", buf[i]);
+        got += k;
+      } else if(!c.connected()) {
+        closed_ms = millis() - t1;
+        break;
+      } else delay(1);
+    }
+    c.stop();
+    r += String(" got=") + got;
+    if(got) r += String(" first_ms=") + first_ms + " head=" + head;
+    r += closed_ms ? String(" peer_closed_ms=") + closed_ms : String(" peer_open_at_2s");
+    return r + "\n";
+  } // Probe
+
   /// four, key 8-63 chars or empty for an open softAP); /fan?ssid= disables. A change drops a
   /// running bridge (home first); with the relay still on it re-seeks under the new settings.
+  /// /fan?probe=<hex>[&port=N] runs Probe() (port defaults to 20320).
   inline String Handle(ESP8266WebServer &s) {
     String r;
+    if(s.hasArg("probe")) r += Probe(s.arg("probe"), s.hasArg("port") ? s.arg("port").toInt() : 20320);
     if(s.hasArg("ssid")) {
       String ssid = s.arg("ssid"), key = s.arg("key");
       IPAddress own, fan;

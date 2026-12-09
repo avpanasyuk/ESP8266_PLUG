@@ -43,7 +43,7 @@ one recovery path that needs no network.
 | `config?ssid=…&pass=…` | set credentials; answers 400 if either is missing or empty |
 | `forget` | erase stored credentials and reboot to the compile-time default |
 | `pin?i=n[&set=v][&mode=v]` | read or drive any GPIO — inherited from C_ESP; `i=12` is the relay |
-| `fan` | fan-bridge state and tallies; `fan?ssid=…&ip=…&fan=…&key=…` configures, `fan?ssid=` disables (below) |
+| `fan` | fan-bridge state and tallies; `fan?ssid=…&ip=…&fan=…&key=…` configures, `fan?ssid=` disables, `fan?probe=<hex>[&port=n]` tests TCP to the device from the plug itself (below) |
 
 ## Fan bridge (per unit, off by default)
 
