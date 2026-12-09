@@ -36,6 +36,9 @@ namespace FanBridge {
   static constexpr uint32_t ScanFast_ms = 15UL * 1000, ScanSlow_ms = 2UL * 60 * 1000;
   static constexpr uint32_t ScanFastFor_ms = 10UL * 60 * 1000;
   static constexpr uint32_t Join_ms = 20UL * 1000, LinkLoss_ms = 30UL * 1000;
+  // A filtered all-channel scan takes 2-4 s. While one runs the WiFi state machine is suspended,
+  // and with it its own wedged-scan watchdog, so this one has to stand in for it.
+  static constexpr uint32_t ScanBudget_ms = 15UL * 1000;
 
   inline const char *Name = "";
   inline String FanSSID, Key;
@@ -45,6 +48,8 @@ namespace FanBridge {
   inline State_t State = State_t::HOME;
   inline uint32_t SeekStart_ms, LastScan_ms, StateSince_ms, LinkDownSince_ms;
   inline bool Scanning = false, NaptReady = false;
+  // Events while away never reach the fleet log, so /fan carries the tallies.
+  inline uint16_t Bridges = 0, JoinFails = 0, LinkLosses = 0, ScanWedges = 0;
   inline int32_t FanChannel = 0, FanRSSI = 0;
   inline uint8_t FanBSSID[6];
   inline WiFiSleepType_t SleepAtHome = WIFI_MODEM_SLEEP;
@@ -77,17 +82,30 @@ namespace FanBridge {
     String ssid = f.readStringUntil('\n'), own = f.readStringUntil('\n'), fan = f.readStringUntil('\n');
     Key = f.readStringUntil('\n');
     ssid.trim(), own.trim(), fan.trim(), Key.trim();
-    if(OwnIP.fromString(own) && FanIP.fromString(fan)) FanSSID = ssid;
-    else debug_puts("FAN,config unreadable -- bridge disabled\n");
+    if(!OwnIP.fromString(own) || !FanIP.fromString(fan)) {
+      debug_puts("FAN,config unreadable -- bridge disabled\n");
+      return;
+    }
+    // Here, on the home network, where a failure reaches the fleet log; a bridge without NAPT
+    // would only blackhole the router. The table is allocated once and kept.
+    if(!NaptReady) {
+      err_t r = ip_napt_init(NaptEntries, NaptPortmaps);
+      NaptReady = r == ERR_OK;
+      if(!NaptReady) {
+        debug_printf("FAN,ip_napt_init failed %d -- bridge disabled\n", (int)r);
+        return;
+      }
+    }
+    FanSSID = ssid;
   } // Load
 
   /// Back to the home network: the inverse of Join(), then the WiFi state machine rejoins.
   inline void GoHome() {
-    if(NaptReady) ip_napt_enable_no(SOFTAP_IF, 0);
+    ip_napt_enable_no(SOFTAP_IF, 0);
     WiFi.softAPdisconnect(true);
     WiFi.disconnect(false);
-    WiFi.config(0U, 0U, 0U); // back to DHCP
     WiFiConn::SetMode(WIFI_STA);
+    WiFi.config(0U, 0U, 0U); // back to DHCP
     WiFi.setSleepMode(SleepAtHome);
     WiFiConn::Resume(true);
   } // GoHome
@@ -111,15 +129,10 @@ namespace FanBridge {
   } // Join
 
   inline void StartBridge() {
-    if(!NaptReady) {
-      err_t r = ip_napt_init(NaptEntries, NaptPortmaps);
-      NaptReady = r == ERR_OK;
-      if(!NaptReady) debug_printf("FAN,ip_napt_init failed %d\n", (int)r);
-    }
-    if(NaptReady) ip_napt_enable_no(SOFTAP_IF, 1);
+    ip_napt_enable_no(SOFTAP_IF, 1); // NaptReady is a precondition of Enabled(), see Load()
     LinkDownSince_ms = 0;
+    ++Bridges;
     SetState(State_t::BRIDGED);
-    debug_printf("FAN,joined ch=%d rssi=%d napt=%d\n", (int)FanChannel, (int)WiFi.RSSI(), NaptReady);
   } // StartBridge
 
   /// The scanner is borrowed from the WiFi state machine for the scan only: its own rescan
@@ -127,7 +140,18 @@ namespace FanBridge {
   inline void Seek() {
     if(Scanning) {
       int16_t n = WiFi.scanComplete();
-      if(n == WIFI_SCAN_RUNNING) return;
+      if(n == WIFI_SCAN_RUNNING) {
+        if(millis() - LastScan_ms < ScanBudget_ms) return;
+        // Wedged. scanDelete does not clear the ESP8266 scanning flag, so hand the radio back
+        // with a rescan: the state machine's own watchdog then reboots if the wedge persists,
+        // and a reboot lands home with the relay open.
+        ++ScanWedges;
+        debug_puts("FAN,scan wedged -- radio returned\n");
+        WiFi.scanDelete();
+        Scanning = false;
+        WiFiConn::Resume(true);
+        return;
+      }
       Scanning = false;
       int best = -1;
       for(int i = 0; i < n; ++i)
@@ -182,6 +206,7 @@ namespace FanBridge {
     case State_t::JOINING:
       if(WiFi.status() == WL_CONNECTED) StartBridge();
       else if(!RelayOn || millis() - StateSince_ms > Join_ms) {
+        if(RelayOn) ++JoinFails;
         debug_printf("FAN,join failed status=%d\n", (int)WiFi.status());
         GoHome();
         SetState(RelayOn ? State_t::SEEKING : State_t::HOME);
@@ -191,6 +216,7 @@ namespace FanBridge {
       if(WiFi.status() == WL_CONNECTED) LinkDownSince_ms = 0;
       else if(LinkDownSince_ms == 0) LinkDownSince_ms = millis() | 1;
       if(!RelayOn || (LinkDownSince_ms && millis() - LinkDownSince_ms > LinkLoss_ms)) {
+        if(RelayOn) ++LinkLosses;
         debug_printf("FAN,leaving relay=%d link=%d\n", RelayOn, (int)WiFi.status());
         GoHome();
         if(RelayOn) SeekStart_ms = millis(), LastScan_ms = millis();
@@ -201,13 +227,14 @@ namespace FanBridge {
   } // Loop
 
   /// GET /fan reports; /fan?ssid=<SSID>&ip=<own>&fan=<device>&key=<softAP key> enables (all
-  /// four, key 8-63 chars or empty for an open softAP); /fan?ssid= disables. Takes effect at the
-  /// next relay-on.
+  /// four, key 8-63 chars or empty for an open softAP); /fan?ssid= disables. A change drops a
+  /// running bridge (home first); with the relay still on it re-seeks under the new settings.
   inline String Handle(ESP8266WebServer &s) {
     String r;
     if(s.hasArg("ssid")) {
       String ssid = s.arg("ssid"), key = s.arg("key");
       IPAddress own, fan;
+      const uint32_t m = Mask24;
       if(ssid.length() == 0) {
         LittleFS.remove(ConfigFile);
         FanSSID = "";
@@ -215,6 +242,9 @@ namespace FanBridge {
       } else if(ssid.length() > 32 || !own.fromString(s.arg("ip")) || !fan.fromString(s.arg("fan")) ||
                 (key.length() != 0 && (key.length() < 8 || key.length() > 63)))
         r += "refused: needs ssid (<=32), ip, fan, and key empty or 8-63 chars\n";
+      else if((uint32_t)own == (uint32_t)fan || ((uint32_t)own & m) != ((uint32_t)fan & m) ||
+              ((uint32_t)own & m) == ((uint32_t)AP_IP & m))
+        r += "refused: ip and fan must differ, share one /24, and stay off the softAP's /24\n";
       else {
         File f = LittleFS.open(ConfigFile, "w");
         if(!f) r += "refused: cannot write config\n";
@@ -222,9 +252,14 @@ namespace FanBridge {
           f.printf("%s\n%s\n%s\n%s\n", ssid.c_str(), own.toString().c_str(), fan.toString().c_str(), key.c_str());
           f.close();
           Load();
-          r += "bridge configured\n";
+          r += Enabled() ? "bridge configured\n" : "bridge NOT enabled -- see /log\n";
         }
       }
+      // A scan in flight holds the state machine; SEEKING finishes it before reacting.
+      if(Away()) {
+        GoHome();
+        SetState(State_t::HOME);
+      } else if(State == State_t::SEEKING && !Scanning) SetState(State_t::HOME);
     }
     r += String("state=") + StateName() + " since_s=" + (millis() - StateSince_ms) / 1000;
     if(Enabled())
@@ -233,8 +268,9 @@ namespace FanBridge {
     else r += " disabled";
     if(FanChannel) r += String(" last_ch=") + FanChannel + " last_rssi=" + FanRSSI;
     if(State == State_t::BRIDGED)
-      r += String(" rssi=") + WiFi.RSSI() + " ap_clients=" + WiFi.softAPgetStationNum() + " napt=" + NaptReady;
-    r += String(" heap=") + ESP.getFreeHeap() + "\n";
+      r += String(" rssi=") + WiFi.RSSI() + " ap_clients=" + WiFi.softAPgetStationNum();
+    r += String(" bridges=") + Bridges + " join_fails=" + JoinFails + " link_losses=" + LinkLosses +
+         " scan_wedges=" + ScanWedges + " heap=" + ESP.getFreeHeap() + "\n";
     return r;
   } // Handle
 } // namespace FanBridge
