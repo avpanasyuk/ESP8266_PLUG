@@ -170,8 +170,9 @@ namespace FanBridge {
     inline uint32_t Count = 0; // all recorded, the ring keeps the last N
     inline uint16_t Port = 20320;
     inline netif_output_fn Orig[2] = {nullptr, nullptr};
-    /// Raw IP+TCP headers of the first SYN of the last NS connections out, retransmits skipped.
-    constexpr uint8_t NS = 4, SynBytes = 64;
+    /// Raw IP+TCP headers of the first SYN out, SYN in and SYN-ACK in of each connection
+    /// (retransmits skipped): a client SYN before and after NAPT, and the device's answer.
+    constexpr uint8_t NS = 6, SynBytes = 64;
     inline uint8_t Syn[NS][SynBytes], SynLen[NS];
     inline uint32_t SynCount = 0;
 
@@ -212,9 +213,13 @@ namespace FanBridge {
         if(sp != Port && dp != Port) return;
         flags = h[hl + 13];
         csum = TcpChecksumOK(h, hl, len);
-        static uint16_t LastSynPort = 0;
-        if((flags & 2) && !in && sp != LastSynPort) { // first SYN out of each connection
-          LastSynPort = sp;
+        // One slot per connection and stream (SYN out, SYN in, SYN-ACK in), keyed on the
+        // client-side port, so retransmits do not crowd the dump.
+        static uint16_t Last[3] = {0, 0, 0};
+        const uint8_t stream = !in ? 0 : (flags & 0x10) ? 2 : 1;
+        const uint16_t cport = stream == 2 ? dp : sp;
+        if((flags & 2) && cport != Last[stream]) {
+          Last[stream] = cport;
           const uint8_t k = SynCount++ % NS;
           SynLen[k] = len < SynBytes ? len : SynBytes;
           memcpy(Syn[k], h, SynLen[k]);
