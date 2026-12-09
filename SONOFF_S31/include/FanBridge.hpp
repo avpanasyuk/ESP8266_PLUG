@@ -160,12 +160,32 @@ namespace FanBridge {
       uint32_t ms, src, dst;
       uint16_t sp, dp;
       uint8_t ifn, proto, flags; // TCP flags, or the ICMP type
+      uint8_t csum;              // TCP checksum: 0 bad, 1 good, 2 segment not all in this pbuf
     };
     constexpr uint8_t N = 24;
     inline Ev_t Ring[N];
     inline uint32_t Count = 0; // all recorded, the ring keeps the last N
     inline uint16_t Port = 20320;
     inline netif_output_fn Orig[2] = {nullptr, nullptr};
+    /// Raw IP+TCP headers of the last SYNs, to compare a forwarded SYN with the plug's own.
+    constexpr uint8_t NS = 4, SynBytes = 64;
+    inline uint8_t Syn[NS][SynBytes], SynLen[NS];
+    inline uint32_t SynCount = 0;
+
+    /// One's-complement sum over the pseudo-header and the segment; 0xFFFF means it checks.
+    inline uint8_t TcpChecksumOK(const uint8_t *h, uint8_t hl, uint16_t len) {
+      const uint16_t total = h[2] << 8 | h[3];
+      if(total > len || total < hl + 20) return 2;
+      const uint16_t tl = total - hl;
+      uint32_t s = 0;
+      for(uint8_t i = 12; i < 20; i += 2) s += h[i] << 8 | h[i + 1];
+      s += IP_PROTO_TCP + tl;
+      const uint8_t *t = h + hl;
+      for(uint16_t i = 0; i + 1 < tl; i += 2) s += t[i] << 8 | t[i + 1];
+      if(tl & 1) s += t[tl - 1] << 8;
+      while(s >> 16) s = (s & 0xFFFF) + (s >> 16);
+      return s == 0xFFFF;
+    } // TcpChecksumOK
 
     inline void Note(uint8_t ifn, const pbuf *p) {
       if(p->len < 20) return;
@@ -174,13 +194,19 @@ namespace FanBridge {
       const uint8_t hl = (h[0] & 15) * 4, proto = h[9];
       if(hl < 20) return;
       uint16_t sp = 0, dp = 0;
-      uint8_t flags;
+      uint8_t flags, csum = 2;
       if(proto == IP_PROTO_TCP) {
         if(p->len < hl + 14) return;
         sp = h[hl] << 8 | h[hl + 1];
         dp = h[hl + 2] << 8 | h[hl + 3];
         if(sp != Port && dp != Port) return;
         flags = h[hl + 13];
+        csum = TcpChecksumOK(h, hl, p->len);
+        if(flags & 2) { // SYN
+          const uint8_t k = SynCount++ % NS;
+          SynLen[k] = p->len < SynBytes ? p->len : SynBytes;
+          memcpy(Syn[k], h, SynLen[k]);
+        }
       } else if(proto == IP_PROTO_ICMP) {
         if(p->len < hl + 1 || h[hl] != 3) return;
         flags = h[hl];
@@ -189,7 +215,7 @@ namespace FanBridge {
       e.ms = millis();
       memcpy(&e.src, h + 12, 4);
       memcpy(&e.dst, h + 16, 4);
-      e.sp = sp, e.dp = dp, e.ifn = ifn, e.proto = proto, e.flags = flags;
+      e.sp = sp, e.dp = dp, e.ifn = ifn, e.proto = proto, e.flags = flags, e.csum = csum;
     } // Note
 
     template <uint8_t I>
@@ -222,8 +248,16 @@ namespace FanBridge {
           const char *fl = "FSRPAU";
           for(uint8_t b = 0; b < 6; ++b)
             if(e.flags & (1 << b)) r += fl[b];
+          r += e.csum == 1 ? " csum=ok" : e.csum == 0 ? " csum=BAD" : " csum=?";
         }
         r += "\n";
+      }
+      for(uint32_t i = SynCount > NS ? SynCount - NS : 0; i < SynCount; ++i) {
+        const uint8_t k = i % NS;
+        char hex[2 * SynBytes + 1];
+        for(uint8_t j = 0; j < SynLen[k]; ++j) sprintf(hex + 2 * j, "%02x", Syn[k][j]);
+        hex[2 * SynLen[k]] = 0;
+        r += String("syn ") + hex + "\n";
       }
       return r;
     } // Report
@@ -391,7 +425,7 @@ namespace FanBridge {
     String r;
     if(s.hasArg("trace")) {
       if(s.arg("trace") == "clear") {
-        Trace::Count = 0;
+        Trace::Count = Trace::SynCount = 0;
         r += "trace cleared\n";
       } else r += Trace::Report();
     }
