@@ -117,11 +117,14 @@ namespace FanBridge {
   /// Back to the home network: the inverse of Join(), then the WiFi state machine rejoins.
   inline void GoHome() {
     ip_napt_enable_no(SOFTAP_IF, 0);
+    // softAP() keeps any non-zero address, so the state machine's recovery portal would come up
+    // on the bridge's subnet. softAPConfig() enables the AP itself: before the disconnect.
+    WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), Mask24);
     WiFi.softAPdisconnect(true);
     WiFi.disconnect(false);
     WiFiConn::SetMode(WIFI_STA);
     WiFi.config(0U, 0U, 0U); // back to DHCP
-    WiFi.setSleepMode(SleepAtHome);
+    if(!WiFi.setSleepMode(SleepAtHome)) debug_puts("FAN,sleep mode restore FAILED\n");
     WiFiConn::Resume(true);
   } // GoHome
 
@@ -132,13 +135,14 @@ namespace FanBridge {
     // that lwIP accepts the config; nothing is routed beyond it.
     if(!WiFi.config(OwnIP, FanIP, Mask24)) debug_puts("FAN,static config FAILED\n");
     WiFi.softAPConfig(AP_IP, AP_IP, Mask24);
-    // The softAP follows the station's channel; its clients re-associate after each move.
-    if(!WiFi.softAP(String(Name) + "-fan", Key.length() ? Key.c_str() : nullptr))
+    // Raised on the device's channel from the start: the softAP follows the station, and the
+    // ESP8266 announces no channel switch, so a client that joined elsewhere would be dropped.
+    if(!WiFi.softAP(String(Name) + "-fan", Key.length() ? Key.c_str() : nullptr, FanChannel))
       debug_puts("FAN,softAP start FAILED\n");
     // Modem sleep defers each frame to a DTIM beacon, ~100 ms; the device's ~50 ms half-close
     // window does not survive that.
     SleepAtHome = WiFi.getSleepMode();
-    WiFi.setSleepMode(WIFI_NONE_SLEEP);
+    if(!WiFi.setSleepMode(WIFI_NONE_SLEEP)) debug_puts("FAN,NONE_SLEEP FAILED\n");
     WiFi.begin(FanSSID.c_str(), nullptr, FanChannel, FanBSSID);
     SetState(State_t::JOINING);
   } // Join
@@ -154,7 +158,9 @@ namespace FanBridge {
 
   /// The scanner is borrowed from the WiFi state machine for the scan only: its own rescan
   /// would read, and delete, these results.
-  inline void Seek() {
+  inline void Seek(bool RelayOn) {
+    // The core hands the SDK this pointer as is; a /fan write must not free it mid-scan.
+    static char ScanSSID[33];
     if(Scanning) {
       int16_t n = WiFi.scanComplete();
       if(n == WIFI_SCAN_RUNNING) {
@@ -179,7 +185,8 @@ namespace FanBridge {
         memcpy(FanBSSID, WiFi.BSSID(best), sizeof(FanBSSID));
       }
       WiFi.scanDelete();
-      if(best >= 0) Join(); // keeps the state machine suspended
+      // Relay opened during the scan: no point leaving home for a device losing power.
+      if(best >= 0 && RelayOn) Join(); // keeps the state machine suspended
       else WiFiConn::Resume(false);
       return;
     }
@@ -191,7 +198,8 @@ namespace FanBridge {
       return;
     LastScan_ms = millis();
     WiFiConn::Suspend();
-    WiFi.scanNetworks(true, false, 0, (uint8_t *)FanSSID.c_str());
+    strlcpy(ScanSSID, FanSSID.c_str(), sizeof(ScanSSID));
+    WiFi.scanNetworks(true, false, 0, (uint8_t *)ScanSSID);
     Scanning = true;
   } // Seek
 
@@ -215,11 +223,7 @@ namespace FanBridge {
       // A scan in flight finishes first: it holds the state machine suspended. Disabled by /fan
       // mid-scan is the same exit as relay off.
       if((!RelayOn || !Enabled()) && !Scanning) SetState(State_t::HOME);
-      else Seek();
-      if((!RelayOn || !Enabled()) && State == State_t::JOINING) { // found just as the reason to go ended
-        GoHome();
-        SetState(State_t::HOME);
-      }
+      else Seek(RelayOn);
       break;
     case State_t::JOINING:
       if(WiFi.status() == WL_CONNECTED && RelayOn && StartBridge()) break;
@@ -264,10 +268,13 @@ namespace FanBridge {
         File f = LittleFS.open(ConfigFile, "w");
         if(!f) r += "refused: cannot write config\n";
         else {
-          f.printf("%s\n%s\n%s\n%s\n", ssid.c_str(), own.toString().c_str(), fan.toString().c_str(), key.c_str());
+          const size_t want = ssid.length() + own.toString().length() + fan.toString().length() + key.length() + 4;
+          const size_t wrote =
+            f.printf("%s\n%s\n%s\n%s\n", ssid.c_str(), own.toString().c_str(), fan.toString().c_str(), key.c_str());
           f.close();
           Load();
           changed = true;
+          if(wrote != want) r += "config write short -- ";
           r += Enabled() ? "bridge configured\n" : "bridge NOT enabled -- see /log\n";
         }
       }

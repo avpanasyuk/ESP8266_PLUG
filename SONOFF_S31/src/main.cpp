@@ -280,7 +280,9 @@ void setup() {
 // hurry an update along; a plug whose load is ON waits for its own next off window,
 // or takes an espota push to plug-XXYYZZ (which lasts only until that window).
 static void CheckFleetOTA() {
-  if(!RelayIsOn() && !FanBridge::Away()) avp::PullUpdateFromFleetServer(NAME, FW_VERSION);
+  // Connected, not merely not-away: after a bridge the home lease takes seconds to return.
+  if(!RelayIsOn() && !FanBridge::Away() && WiFi.status() == WL_CONNECTED)
+    avp::PullUpdateFromFleetServer(NAME, FW_VERSION);
 } // CheckFleetOTA
 
 // The BOOT row has to wait for the connection -- FleetServerDebug silently drops

@@ -43,6 +43,27 @@ one recovery path that needs no network.
 | `config?ssid=…&pass=…` | set credentials; answers 400 if either is missing or empty |
 | `forget` | erase stored credentials and reboot to the compile-time default |
 | `pin?i=n[&set=v][&mode=v]` | read or drive any GPIO — inherited from C_ESP; `i=12` is the relay |
+| `fan` | fan-bridge state and tallies; `fan?ssid=…&ip=…&fan=…&key=…` configures, `fan?ssid=` disables (below) |
+
+## Fan bridge (per unit, off by default)
+
+A plug that powers a device running only its own access point can route a LAN router to it
+(`include/FanBridge.hpp`). Configured with `/fan`, stored in LittleFS, so the fleet image is the
+same on every plug and inert on a plug without the file.
+
+The network follows the relay. **Relay off** (the device is unpowered): an ordinary fleet plug on
+the home network. **Relay on**: the plug scans for the device's SSID while still home, then joins
+it as a station with the static `ip` (the device's DHCP is not relied on), raises a softAP
+`<plug-name>-fan` on the device's channel with the `key`, and forwards softAP clients to the
+device's subnet through lwIP NAPT (layer 3, so TCP stays end to end). A failed join, a lost link,
+relay off, or a `/fan` change returns it home.
+
+While bridged the plug is off the home network: its name does not reach it, the fleet pull and the
+bsd log are skipped, and its HTTP API answers only on the softAP address (`AP_IP` in
+`FanBridge.hpp`), through the router. Events in that time reach only `/log`; `/fan` carries the
+tallies (`bridges`, `join_fails`, `link_losses`, `scan_wedges`) and free heap. The router needs a
+static route to the device's /24 via the softAP address and must not take a default route from
+the softAP's DHCP. Any reboot opens the relay (as on every plug) and so powers the device off.
 
 Power is derived from the meter's CF pulse train rather than its power register, so it stays
 continuous down to the meter's ~0.2 W floor. Below that a plug reads zero watts *and* zero amps.
