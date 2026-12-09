@@ -255,7 +255,7 @@ namespace FanBridge {
       for(uint32_t i = SynCount > NS ? SynCount - NS : 0; i < SynCount; ++i) {
         const uint8_t k = i % NS;
         char hex[2 * SynBytes + 1];
-        for(uint8_t j = 0; j < SynLen[k]; ++j) sprintf(hex + 2 * j, "%02x", Syn[k][j]);
+        for(uint8_t j = 0; j < SynLen[k]; ++j) sprintf(hex + 2 * j, "%02x", (unsigned)Syn[k][j]);
         hex[2 * SynLen[k]] = 0;
         r += String("syn ") + hex + "\n";
       }
@@ -402,7 +402,7 @@ namespace FanBridge {
         if(!got) first_ms = millis() - t1;
         uint8_t buf[128];
         int k = c.read(buf, min(a, (int)sizeof(buf)));
-        for(int i = 0; i < k && got + i < 32; ++i) sprintf(head + 2 * (got + i), "%02x", buf[i]);
+        for(int i = 0; i < k && got + i < 32; ++i) sprintf(head + 2 * (got + i), "%02x", (unsigned)buf[i]);
         got += k;
       } else if(!c.connected()) {
         closed_ms = millis() - t1;
