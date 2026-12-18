@@ -24,6 +24,19 @@
 #include "C_ESP/StaticWiFi_Conn.hpp"
 #include "C_General/Error.hpp"
 
+/// lwIP's NAPT state, a global of ip4.c that no header declares: mirrored from
+/// esp82xx-nonos-linklayer patches/napt.patch. Nat::Ready() checks it against the live table.
+extern "C" {
+struct napt_data {
+  struct napt_table *table;
+  struct portmap_table *portmap_table;
+  int nr_active_tcp, nr_active_udp, nr_active_icmp;
+  u16_t list, list_last, free, napt_max;
+  u8_t portmap_max;
+};
+extern struct napt_data *napt_data;
+}
+
 namespace FanBridge {
   using WiFiConn = avp::StaticWiFi_Conn;
 
@@ -69,6 +82,72 @@ namespace FanBridge {
     }
     return "?";
   } // StateName
+
+  /// Keeps dead connections from filling the NAPT table. The library holds a TCP entry for 30 min
+  /// after its last packet unless both FINs were acknowledged; it records a RST but ignores it. A
+  /// device that answers SYN-ACK and then resets, or dies mid-connection, so costs a slot for
+  /// 30 min per attempt, and with no slot free the library sends each new SYN from port 0.
+  /// The library runs in the SDK's lwIP context and this in loop(): they never preempt each other.
+  namespace Nat {
+    inline uint32_t PortZero = 0; // packets sent with no slot free
+    // Silence that ends a connection the library would keep for 30 min. A half-closed one may still
+    // be waiting for its answer; an open one may be a device that hung without a word.
+    constexpr uint32_t HalfClosed_ms = 60UL * 1000, Open_ms = 10UL * 60 * 1000;
+
+    /// The mirrored layout reads back what ip_napt_init() was given.
+    inline bool Ready() {
+      return napt_data && napt_data->table && napt_data->napt_max == NaptEntries &&
+             napt_data->portmap_max == NaptPortmaps;
+    } // Ready
+
+    /// Calls f on every entry in use; returns their number.
+    template <typename F>
+    uint16_t ForEach(F f) {
+      uint16_t n = 0;
+      if(!Ready()) return n;
+      for(uint16_t i = napt_data->list; i < NaptEntries && n < NaptEntries; i = napt_data->table[i].next, ++n)
+        f(napt_data->table[i]);
+      return n;
+    } // ForEach
+
+    inline uint16_t Used() {
+      return ForEach([](napt_table &) {});
+    } // Used
+
+    /// Without `synack` the library frees an entry 20 s after its last packet, at the next lookup.
+    /// The other flags go too, so a new connection reusing the client port starts clean. The flags
+    /// feed only that timeout: clearing them never changes how a packet is matched or rewritten.
+    inline void Retire(napt_table &t) { t.synack = t.rst = t.fin1 = t.fin2 = t.finack1 = t.finack2 = 0; }
+
+    /// Reset, or closed by both sides: over, only stragglers to come.
+    inline bool Over(const napt_table &t) { return t.rst || (t.fin1 && t.fin2); }
+
+    inline void RetireDead() {
+      const uint32_t now = sys_now();
+      ForEach([now](napt_table &t) {
+        if(t.proto != IP_PROTO_TCP) return;
+        if(Over(t) || now - t.last > (t.fin1 || t.fin2 ? HalfClosed_ms : Open_ms)) Retire(t);
+      });
+    } // RetireDead
+
+    /// A client SYN about to reach the library, which reuses an entry with the same source but
+    /// keeps its flags: the new connection must not inherit the old one's end.
+    /// @param src, sport in network order
+    inline void OnClientSyn(uint32_t src, uint16_t sport) {
+      ForEach([=](napt_table &t) {
+        if(t.proto == IP_PROTO_TCP && t.src == src && t.sport == sport && (t.rst || t.fin1 || t.fin2)) Retire(t);
+      });
+    } // OnClientSyn
+
+    /// Every entry goes at the next lookup: nothing from before a join survives it.
+    inline void RetireAll() {
+      const uint32_t old = sys_now() - IP_NAPT_TIMEOUT_MS_TCP_DISCON - 1;
+      ForEach([old](napt_table &t) {
+        Retire(t);
+        t.last = old;
+      });
+    } // RetireAll
+  } // namespace Nat
 
   inline void SetState(State_t s) {
     State = s;
@@ -175,6 +254,7 @@ namespace FanBridge {
     constexpr uint8_t NS = 6, SynBytes = 64;
     inline uint8_t Syn[NS][SynBytes], SynLen[NS];
     inline uint32_t SynCount = 0;
+    inline uint16_t Last[3] = {0, 0, 0}; // port last dumped, per stream
 
     /// One's-complement sum over the pseudo-header and the segment; 0xFFFF means it checks.
     inline uint8_t TcpChecksumOK(const uint8_t *h, uint8_t hl, uint16_t len) {
@@ -210,12 +290,17 @@ namespace FanBridge {
         if(len < hl + 14) return;
         sp = h[hl] << 8 | h[hl + 1];
         dp = h[hl + 2] << 8 | h[hl + 3];
-        if(sp != Port && dp != Port) return;
         flags = h[hl + 13];
+        if(!in && sp == 0) ++Nat::PortZero;
+        if(in && ifn == SOFTAP_IF && (flags & 0x12) == 2) {
+          uint32_t src;
+          memcpy(&src, h + 12, 4);
+          Nat::OnClientSyn(src, lwip_htons(sp));
+        }
+        if(sp != Port && dp != Port) return;
         csum = TcpChecksumOK(h, hl, len);
         // One slot per connection and stream (SYN out, SYN in, SYN-ACK in), keyed on the
-        // client-side port, so retransmits do not crowd the dump.
-        static uint16_t Last[3] = {0, 0, 0};
+        // client-side port (the mapped one beyond NAPT), so retransmits do not crowd the dump.
         const uint8_t stream = !in ? 0 : (flags & 0x10) ? 2 : 1;
         const uint16_t cport = stream == 2 ? dp : sp;
         if((flags & 2) && cport != Last[stream]) {
@@ -308,6 +393,7 @@ namespace FanBridge {
   /// False if NAPT would not enable: the caller treats that as a failed join.
   inline bool StartBridge() {
     if(ip_napt_enable_no(SOFTAP_IF, 1) != ERR_OK) return false; // the table exists: Load()
+    Nat::RetireAll();
     Trace::Arm();
     LinkDownSince_ms = 0;
     ++Bridges;
@@ -396,6 +482,7 @@ namespace FanBridge {
       }
       break;
     case State_t::BRIDGED:
+      avp::Periodically<Nat::RetireDead>::Run(1000);
       if(WiFi.status() == WL_CONNECTED) LinkDownSince_ms = 0;
       else if(LinkDownSince_ms == 0) LinkDownSince_ms = millis() | 1;
       if(!RelayOn || (LinkDownSince_ms && millis() - LinkDownSince_ms > LinkLoss_ms)) {
@@ -468,6 +555,7 @@ namespace FanBridge {
     if(s.hasArg("trace")) {
       if(s.arg("trace") == "clear") {
         Trace::Count = Trace::SynCount = 0;
+        memset(Trace::Last, 0, sizeof(Trace::Last));
         r += "trace cleared\n";
       } else r += Trace::Report();
     }
@@ -512,7 +600,7 @@ namespace FanBridge {
     if(State == State_t::BRIDGED)
       r += String(" rssi=") + WiFi.RSSI() + " ap_clients=" + WiFi.softAPgetStationNum();
     r += String(" bridges=") + Bridges + " join_fails=" + JoinFails + " link_losses=" + LinkLosses +
-         " scan_wedges=" + ScanWedges + " heap=" + ESP.getFreeHeap() + "\n";
+         " scan_wedges=" + ScanWedges + " napt=" + Nat::Used() + "/" + NaptEntries + " port0=" + Nat::PortZero + " heap=" + ESP.getFreeHeap() + "\n";
     return r;
   } // Handle
 } // namespace FanBridge

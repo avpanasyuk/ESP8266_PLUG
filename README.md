@@ -69,7 +69,11 @@ firmware does not set; and any plug reboot opens the relay, powering the device 
 While bridged the plug is off the home network: its name does not reach it, the fleet pull and the
 bsd log are skipped, and its HTTP API answers only on the softAP address (`AP_IP` in
 `FanBridge.hpp`), through the router. Events in that time reach only `/log`; `/fan` carries the
-tallies (`bridges`, `join_fails`, `link_losses`, `scan_wedges`) and free heap. The router needs a
+tallies (`bridges`, `join_fails`, `link_losses`, `scan_wedges`), the NAPT table's use (`napt`) and
+free heap. `port0` counts packets sent while the table was full: lwIP then uses source port 0, and
+no reply finds its way back. lwIP alone holds a slot for 30 min unless both sides closed
+cleanly; the firmware frees it after 20 s of silence once the connection was reset or closed by both
+sides, 1 min if closed by one, 10 min if open. The router needs a
 static route to the device's /24 via the softAP address and must not take a default route from
 the softAP's DHCP. Everything it forwards must leave with its softAP-side address as the source:
 NAPT maps a reply back to whatever source it saw, and the plug routes only the softAP /24, so a
