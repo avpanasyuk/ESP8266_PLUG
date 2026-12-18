@@ -6,3 +6,4 @@
 - [Open-relay current is a pulse artefact](open-relay-current-is-a-pulse-artefact.md) — amps holds ~0.06 A for 30 s after each CF pulse; judge trickle by Wh over minutes.
 - [The calibration trim is a Kill-A-Watt artefact](calibration-trim-is-a-killawatt-artefact.md) — two UPSes match the UNTRIMMED plug volts to 0.2%; published watts read ~8% high.
 - [SpinningLED fan-relay request](request-from-SpinningLED-fan-relay.md) — plug-E141A0 to bridge TCP 20320 to the fan's own AP; plan sent 2026-12-09, awaiting their four answers.
+- [Hardware Watchdog on leaving the bridge](hardware-watchdog-on-leaving-the-bridge.md) — plug-E141A0 rebooted just after the 23:00 relay-off on 12-15 and 12-16; cause unknown.
